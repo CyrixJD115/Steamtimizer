@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Steamtimizer
+GenericName=Frame generation and scaling for Steam games
+Comment=lsfg-vk frame generation and gamescope scaling per Steam game
+Exec=steamtimizer
+Icon=steamtimizer
+Terminal=false
+Categories=Game;Utility;
+Keywords=lsfg;lossless;scaling;frame;generation;steam;fps;
