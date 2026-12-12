@@ -27,16 +27,25 @@ pub struct Game {
     pub cover: Option<PathBuf>,
 }
 
-/// Steam installs this machine may have: native, the `~/.steam` links, and Flatpak.
+/// Steam installs this machine may have: native, the `~/.steam` links, and Flatpak (on Windows: Program Files).
 pub fn steam_roots() -> Vec<PathBuf> {
     let h = home();
     let mut out: Vec<PathBuf> = Vec::new();
-    for p in [
+    let mut candidates = vec![
         h.join(".local/share/Steam"),
         h.join(".steam/steam"),
         h.join(".steam/root"),
         h.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
-    ] {
+    ];
+    if cfg!(windows) {
+        for var in ["ProgramFiles(x86)", "ProgramFiles"] {
+            if let Some(p) = std::env::var_os(var) {
+                candidates.push(PathBuf::from(p).join("Steam"));
+            }
+        }
+        candidates.push(PathBuf::from(r"C:\Program Files (x86)\Steam"));
+    }
+    for p in candidates {
         if !p.join("steamapps").is_dir() {
             continue;
         }

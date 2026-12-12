@@ -6,6 +6,10 @@
 //!
 //! Tools used: gamescope (upscaling, resolution, cursor, VRR, HDR), DXVK/VKD3D-Proton's own limiters or MangoHud (frame cap),
 //! MangoHud (overlay), GameMode, and environment variables understood by Proton and the GPU drivers.
+//!
+//! Frame generation itself is lsfg-vk by default (its own config file, no launcher needed). A game can use one of the
+//! open-source layers instead, OpenFG or FrameFlux (see `fglayers`, which installs them): those are switched on by the
+//! launcher with each project's environment variables, and lsfg-vk is then kept out of that game with `DISABLE_LSFGVK=1`.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -146,6 +150,84 @@ pub enum Cap {
     Custom,
 }
 
+/// Which frame generation a game uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    /// lsfg-vk with Lossless Scaling (its profile in lsfg-vk's config; no launcher needed).
+    #[default]
+    Lsfg,
+    /// OpenFG: open source (MIT), AMD FidelityFX optical flow. 2x-4x. Through the launcher.
+    OpenFg,
+    /// FrameFlux: open source (LGPL-2.1). 2x-6x. Through the launcher.
+    FrameFlux,
+}
+
+impl Engine {
+    pub const ALL: [Engine; 3] = [Engine::Lsfg, Engine::OpenFg, Engine::FrameFlux];
+    pub fn label(self) -> &'static str {
+        match self {
+            Engine::Lsfg => "lsfg-vk",
+            Engine::OpenFg => "OpenFG",
+            Engine::FrameFlux => "FrameFlux",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Engine> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "lsfg" | "lsfg-vk" | "lossless" => Some(Engine::Lsfg),
+            "openfg" => Some(Engine::OpenFg),
+            "frameflux" => Some(Engine::FrameFlux),
+            _ => None,
+        }
+    }
+    /// The open-source layer behind this engine (None for lsfg-vk).
+    pub fn tool(self) -> Option<crate::fglayers::Tool> {
+        match self {
+            Engine::Lsfg => None,
+            Engine::OpenFg => Some(crate::fglayers::Tool::OpenFg),
+            Engine::FrameFlux => Some(crate::fglayers::Tool::FrameFlux),
+        }
+    }
+    /// The multipliers each layer accepts (lsfg-vk: see `lsfg::MAX_MULT`).
+    pub fn max_mult(self) -> u32 {
+        match self {
+            Engine::Lsfg => crate::lsfg::MAX_MULT,
+            Engine::OpenFg => 4,
+            Engine::FrameFlux => 6,
+        }
+    }
+}
+
+impl std::fmt::Display for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Settings for OpenFG or FrameFlux (lsfg-vk's live in its own config file).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenFg {
+    pub enabled: bool,
+    /// Frames shown per rendered frame (OpenFG 2-4, FrameFlux 2-6).
+    pub multiplier: u32,
+    /// OpenFG: half-resolution flow. FrameFlux: its "performance" profile instead of "quality".
+    pub performance: bool,
+}
+
+impl Default for OpenFg {
+    fn default() -> Self {
+        OpenFg { enabled: false, multiplier: 2, performance: false }
+    }
+}
+
+impl OpenFg {
+    /// `2x · perf`
+    pub fn summary(&self) -> String {
+        format!("{}x{}", self.multiplier, if self.performance { " · perf" } else { "" })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Hud {
@@ -160,6 +242,10 @@ pub enum Hud {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Launch {
+    /// The frame generation this game uses.
+    pub engine: Engine,
+    /// OpenFG / FrameFlux settings (used when `engine` is one of them).
+    pub open_fg: OpenFg,
     pub scaling: Scaling,
     pub cap: Cap,
     pub cap_fps: u32,
@@ -185,6 +271,17 @@ pub struct Launch {
 impl Launch {
     pub fn is_default(&self) -> bool {
         *self == Launch::default()
+    }
+    /// OpenFG or FrameFlux is on for this game (through the launcher).
+    pub fn open_fg_on(&self) -> bool {
+        self.engine != Engine::Lsfg && self.open_fg.enabled
+    }
+    /// The multiplier the game will start with: the open-source layer's when it's chosen, else lsfg-vk's (from its config).
+    pub fn fg_multiplier(&self, lsfg: Option<u32>) -> Option<u32> {
+        match self.engine {
+            Engine::Lsfg => lsfg,
+            _ => self.open_fg_on().then_some(self.open_fg.multiplier),
+        }
     }
 }
 
@@ -241,6 +338,8 @@ pub struct Ctx {
     pub has_gamemode: bool,
     /// Environment that moves a game to the discrete GPU on this machine (empty when there's no hybrid setup).
     pub offload_env: Vec<(String, String)>,
+    /// The game's chosen OpenFG / FrameFlux layer isn't installed.
+    pub missing_engine: bool,
 }
 
 impl Ctx {
@@ -254,6 +353,7 @@ impl Ctx {
             has_mangohud: s.tools.mangohud,
             has_gamemode: s.tools.gamemode,
             offload_env: offload_env(s),
+            missing_engine: false,
         }
     }
 }
@@ -315,6 +415,39 @@ pub fn plan(l: &Launch, c: &Ctx, cmd: &[String]) -> Plan {
     let mut env = |k: &str, v: String| p.env.push((k.to_string(), v));
     env("LSFGVK_LOG_FILE", lsfg_log(c.appid).display().to_string());
     let fg = c.fg_multiplier.is_some_and(|m| m > 1);
+    if l.engine != Engine::Lsfg {
+        // Only one frame generator per game: keep lsfg-vk out even if a profile in its config still matches this game.
+        env("DISABLE_LSFGVK", "1".into());
+    }
+    if l.open_fg_on() {
+        let f = l.open_fg;
+        let m = f.multiplier.clamp(2, l.engine.max_mult());
+        let hz = c.display.map(|d| d.refresh);
+        match l.engine {
+            Engine::OpenFg => {
+                env("OPENFG_ENABLE", "1".into());
+                env("OPENFG_MULTIPLIER", m.to_string());
+                env("OPENFG_PERFORMANCE_MODE", if f.performance { "1" } else { "0" }.into());
+                // Present at most the refresh rate (-1: let OpenFG detect it).
+                env("OPENFG_MAX_PRESENTED_FPS", hz.map_or("-1".into(), |hz| hz.to_string()));
+            }
+            Engine::FrameFlux => {
+                env("ENABLE_FRAMEFLUX", "1".into());
+                env("FRAMEFLUX_MULTIPLIER", m.to_string());
+                env("FRAMEFLUX_PROFILE", if f.performance { "performance" } else { "quality" }.into());
+                if let Some(hz) = hz {
+                    env("FRAMEFLUX_TARGET_FPS", hz.to_string());
+                }
+            }
+            Engine::Lsfg => {}
+        }
+        if c.missing_engine {
+            p.notes.push(format!(
+                "{} is chosen for this game but isn't installed, so the game starts without frame generation (Settings → Frame generation engines).",
+                l.engine
+            ));
+        }
+    }
     if l.dgpu {
         for (k, v) in &c.offload_env {
             env(k, v.clone());
@@ -358,7 +491,7 @@ pub fn plan(l: &Launch, c: &Ctx, cmd: &[String]) -> Plan {
             }
         }
     }
-    if gamescope && fg && !l.hdr {
+    if gamescope && fg && !l.hdr && l.engine == Engine::Lsfg {
         // lsfg-vk's troubleshooting: V-Sync pacing under gamescope needs gamescope's WSI layer off.
         env("ENABLE_GAMESCOPE_WSI", "0".into());
     }
@@ -443,6 +576,7 @@ mod tests {
             has_mangohud: true,
             has_gamemode: true,
             offload_env: vec![("__NV_PRIME_RENDER_OFFLOAD".into(), "1".into())],
+            missing_engine: false,
         }
     }
 
@@ -502,6 +636,38 @@ mod tests {
         let p = plan(&l, &Ctx { has_gamescope: false, has_gamemode: false, ..ctx() }, &["game".into()]);
         assert_eq!(p.argv, vec!["game"]);
         assert_eq!(p.notes.len(), 2);
+    }
+
+    #[test]
+    fn open_source_engines_are_switched_on_by_the_launcher() {
+        let mut l =
+            Launch { engine: Engine::OpenFg, open_fg: OpenFg { enabled: true, multiplier: 9, performance: true }, ..Default::default() };
+        let p = plan(&l, &ctx(), &["game".into()]);
+        assert_eq!(env(&p, "DISABLE_LSFGVK"), Some("1"));
+        assert_eq!(env(&p, "OPENFG_ENABLE"), Some("1"));
+        assert_eq!(env(&p, "OPENFG_MULTIPLIER"), Some("4"), "OpenFG accepts 2-4");
+        assert_eq!(env(&p, "OPENFG_PERFORMANCE_MODE"), Some("1"));
+        assert_eq!(env(&p, "OPENFG_MAX_PRESENTED_FPS"), Some("144"));
+        l.engine = Engine::FrameFlux;
+        l.open_fg.multiplier = 5;
+        let p = plan(&l, &ctx(), &["game".into()]);
+        assert_eq!(env(&p, "ENABLE_FRAMEFLUX"), Some("1"));
+        assert_eq!(env(&p, "FRAMEFLUX_MULTIPLIER"), Some("5"));
+        assert_eq!(env(&p, "FRAMEFLUX_PROFILE"), Some("performance"));
+        assert_eq!(env(&p, "FRAMEFLUX_TARGET_FPS"), Some("144"));
+        assert_eq!(env(&p, "OPENFG_ENABLE"), None);
+        // Chosen but off: lsfg-vk still kept out, nothing switched on.
+        l.open_fg.enabled = false;
+        let p = plan(&l, &ctx(), &["game".into()]);
+        assert_eq!(env(&p, "DISABLE_LSFGVK"), Some("1"));
+        assert_eq!(env(&p, "ENABLE_FRAMEFLUX"), None);
+        assert_eq!(l.fg_multiplier(Some(3)), None);
+        // The auto cap follows the open-source layer's multiplier.
+        l.open_fg.enabled = true;
+        let c = Ctx { fg_multiplier: l.fg_multiplier(None), ..ctx() };
+        assert_eq!(cap_fps(&Launch { cap: Cap::Auto, ..l.clone() }, &c), Some(28));
+        let missing = plan(&l, &Ctx { missing_engine: true, ..ctx() }, &["game".into()]);
+        assert_eq!(missing.notes.len(), 1);
     }
 
     #[test]

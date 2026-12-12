@@ -1,8 +1,10 @@
-//! Settings: lsfg-vk's global options, the machine as Steamtimizer sees it, files, backups and undo.
+//! Settings: lsfg-vk's global options, the open-source engines (install, update, remove), the machine as Steamtimizer sees
+//! it, files, backups and undo.
 
 use iced::widget::{column, pick_list, row, text, text_input};
 use iced::{Alignment, Element, Length};
 
+use steamtimizer_core::fglayers::{self, State, Tool};
 use steamtimizer_core::launch::{log_dir, store_path};
 use steamtimizer_core::util::{backup_dir, lsfg_config_path};
 use steamtimizer_core::{lsfg, steam, steamcfg};
@@ -16,6 +18,60 @@ fn kv<'a>(k: &'a str, v: String) -> Element<'a, Message> {
 }
 
 const LEVELS: [&str; 4] = ["error", "warning", "info", "debug"];
+
+/// OpenFG and FrameFlux: what's installed, with one-click install, update and remove.
+fn engines(app: &App) -> Element<'_, Message> {
+    let mut c = column![hint(
+        "Free, open-source frame generation for people without Lossless Scaling. Installed for your user only (no password), in \
+         ~/.local/share/fg-layers, and registered as Vulkan layers. Pick one per game in its Frame gen tab."
+    )]
+    .spacing(14);
+    for t in Tool::ALL {
+        let st = app.layer_state(t);
+        let busy = app.installing.is_some();
+        let mut buttons = row![].spacing(8);
+        match &st {
+            State::Missing => buttons = buttons.push(btn(format!("Install {t}"), (!busy).then_some(Message::ToolInstall(t)), primary)),
+            State::Managed(_) => {
+                buttons = buttons.push(btn("Update", (!busy).then_some(Message::ToolInstall(t)), secondary));
+                buttons = buttons.push(btn("Remove", (!busy).then_some(Message::ToolRemove(t)), danger));
+            }
+            State::External(_) => {}
+        }
+        buttons = buttons.push(btn("Project page", Some(Message::Open(t.url().into())), ghost));
+        let log = fglayers::log_path(t);
+        if log.is_file() {
+            buttons = buttons.push(btn("Install log", Some(Message::Open(log)), ghost));
+        }
+        let mut col = column![
+            row![text(t.name()).size(14).font(BOLD), text(format!("{} · {}", t.license(), t.repo())).size(12).color(FAINT)]
+                .spacing(10)
+                .align_y(Alignment::Center),
+            text(st.describe()).size(13).font(MONO).color(if st.installed() { GREEN } else { MUTED }),
+        ]
+        .spacing(4);
+        match &app.installing {
+            Some((x, step)) if *x == t => col = col.push(text(format!("⏳ {step}")).size(13).color(ACCENT)),
+            _ => {
+                if !st.installed() {
+                    col = col.push(hint(t.how()));
+                }
+                col = col.push(buttons);
+            }
+        }
+        if t == Tool::OpenFg && !matches!(st, State::External(_)) {
+            let missing = fglayers::build_tools_missing();
+            if !missing.is_empty() {
+                col = col.push(warn(format!("Needs build tools: {}. {}", missing.join(", "), fglayers::build_tools_hint())));
+            }
+        }
+        if let State::External(_) = st {
+            col = col.push(hint("Installed by a package or the project's own script: update or remove it the same way."));
+        }
+        c = c.push(col);
+    }
+    c.into()
+}
 
 pub fn view(app: &App) -> Element<'_, Message> {
     let path = lsfg_config_path();
@@ -133,17 +189,22 @@ pub fn view(app: &App) -> Element<'_, Message> {
     ]
     .spacing(8);
 
-    let mut body =
-        column![card("lsfg-vk global options", global), card("This machine", machine), card("Undo", undo), card("Where things are", paths)]
-            .spacing(14)
-            .max_width(980);
+    let mut body = column![
+        card("lsfg-vk global options", global),
+        card("Frame generation engines", engines(app)),
+        card("This machine", machine),
+        card("Undo", undo),
+        card("Where things are", paths)
+    ]
+    .spacing(14)
+    .max_width(980);
     if let Some(e) = &app.store_error {
         body = body.push(warn(format!("Launch settings couldn't be read (using defaults): {e}")));
     }
     page(
         header(
             "Settings",
-            "lsfg-vk's global options, your machine, files and backups",
+            "lsfg-vk's global options, open-source engines, your machine, files and backups",
             btn("↻ Rescan", Some(Message::Rescan), secondary).into(),
         ),
         body.into(),

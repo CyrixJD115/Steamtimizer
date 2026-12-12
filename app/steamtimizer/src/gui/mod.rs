@@ -20,7 +20,8 @@ use iced::widget::{container, image, row, stack};
 use iced::{Alignment, Element, Length, window};
 
 use steamtimizer_core::detect::{self, Status};
-use steamtimizer_core::launch::{self, Launch};
+use steamtimizer_core::fglayers::{self, Tool};
+use steamtimizer_core::launch::{self, Engine, Launch};
 use steamtimizer_core::lsfg::{Config, Settings};
 use steamtimizer_core::steam::{self, Game};
 use steamtimizer_core::{bench as core_bench, steamcfg, util};
@@ -150,6 +151,14 @@ pub enum LaunchEdit {
     Reset,
 }
 
+/// Progress of an OpenFG / FrameFlux install or removal running in the background.
+#[derive(Clone, Debug)]
+pub enum ToolEvent {
+    Step(String),
+    /// Ok: what's installed now ("" after a removal).
+    Done(Result<String, String>),
+}
+
 /// Benchmark resolution choice.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Res(pub u32, pub u32);
@@ -182,6 +191,14 @@ pub enum Message {
     OverridePresent(bool),
     PreserveSwapchain(bool),
     Split,
+    // Frame generation engine (lsfg-vk, OpenFG, FrameFlux) and the open-source layers' settings
+    Engine(Engine),
+    OpenFgOn(bool),
+    OpenFgMult(u32),
+    OpenFgPerf(bool),
+    ToolInstall(Tool),
+    ToolRemove(Tool),
+    ToolEvent(Tool, ToolEvent),
     // Launch settings and the launcher
     Launch(LaunchEdit),
     Launcher(bool),
@@ -254,6 +271,10 @@ pub struct App {
     /// The backup taken before this session's first change: Undo restores it.
     pub session_backup: Option<PathBuf>,
     pub bench: BenchState,
+    /// OpenFG and FrameFlux: installed or not, and by whom.
+    pub layers: Vec<(Tool, fglayers::State)>,
+    /// The install or removal running now, with its latest step.
+    pub installing: Option<(Tool, String)>,
     pub launches: Vec<(u32, steamtimizer_core::diag::LaunchRecord)>,
     toast: Option<(String, ToastKind, Instant)>,
     screenshot: Option<PathBuf>,
@@ -303,7 +324,7 @@ impl App {
         };
         let status = detect::detect();
         // Keep the launcher pointing at this binary (cheap; skipped when unchanged).
-        if let Ok(exe) = std::env::current_exe()
+        if let Ok(exe) = steamcfg::self_exe()
             && let Err(e) = steamcfg::write_launcher(&exe)
         {
             eprintln!("couldn't write the launcher: {e:#}");
@@ -343,6 +364,8 @@ impl App {
             env_text: String::new(),
             args_text: String::new(),
             session_backup: None,
+            layers: Vec::new(),
+            installing: None,
             launches: steamtimizer_core::diag::all_launches(),
             toast: None,
             screenshot: opts.screenshot.clone(),
@@ -350,6 +373,7 @@ impl App {
             ticks: 0,
         };
         app.load_covers();
+        app.refresh_layers();
         app.refresh_running();
         if let Some(id) = selected {
             app.select(id);
@@ -395,13 +419,33 @@ impl App {
     }
 
     pub fn enabled_count(&self) -> usize {
-        self.games.iter().filter(|g| self.settings_for(g.appid).is_some()).count()
+        self.games.iter().filter(|g| self.fg_on(g.appid)).count()
+    }
+
+    /// Frame generation is on for this game, with whichever engine it uses.
+    pub fn fg_on(&self, appid: u32) -> bool {
+        let l = self.launch_for(appid);
+        match l.engine {
+            Engine::Lsfg => self.settings_for(appid).is_some(),
+            _ => l.open_fg.enabled,
+        }
+    }
+
+    pub fn layer_state(&self, t: Tool) -> fglayers::State {
+        self.layers.iter().find(|(x, _)| *x == t).map(|(_, s)| s.clone()).unwrap_or(fglayers::State::Missing)
+    }
+
+    pub(super) fn refresh_layers(&mut self) {
+        self.layers = Tool::ALL.into_iter().map(|t| (t, fglayers::state(t))).collect();
     }
 
     /// The launch context for a game, as the launcher would build it now.
     pub fn launch_ctx(&self, g: &Game) -> launch::Ctx {
-        let fg = self.settings_for(g.appid).map(|s| s.multiplier);
-        launch::Ctx::from_status(g.appid, &self.status, fg, g.proton)
+        let l = self.launch_for(g.appid);
+        let fg = l.fg_multiplier(self.settings_for(g.appid).map(|s| s.multiplier));
+        let mut c = launch::Ctx::from_status(g.appid, &self.status, fg, g.proton);
+        c.missing_engine = l.open_fg_on() && l.engine.tool().is_some_and(|t| !self.layer_state(t).installed());
+        c
     }
 
     /// Track running games, and remember the profile each one started with.

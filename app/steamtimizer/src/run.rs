@@ -2,15 +2,14 @@
 //! replaces itself with the game. Anything that goes wrong starts the game unchanged: a launch is never blocked.
 
 use anyhow::{Context, Result};
-use std::os::unix::process::CommandExt;
 use std::process::Command;
 
 use steamtimizer_core::detect::{self, Status, Tools};
 use steamtimizer_core::diag::{self, LaunchRecord};
 use steamtimizer_core::launch::{self, Ctx, Hud, Plan};
 use steamtimizer_core::lsfg::Config;
-use steamtimizer_core::mangohud;
 use steamtimizer_core::util;
+use steamtimizer_core::{fglayers, mangohud};
 
 /// A quick look at the machine: only what the launch needs, so the game starts without delay.
 fn status(need_gpus: bool) -> Status {
@@ -28,10 +27,11 @@ fn status(need_gpus: bool) -> Status {
 
 fn build(appid: u32, cmd: &[String]) -> Result<Plan> {
     let l = launch::Store::load()?.get(appid);
-    let fg = Config::load(&util::lsfg_config_path()).ok().and_then(|c| c.settings_for(appid)).map(|s| s.multiplier);
+    let lsfg = Config::load(&util::lsfg_config_path()).ok().and_then(|c| c.settings_for(appid)).map(|s| s.multiplier);
     // Steam's command for a Proton game runs Proton's script; native games don't.
     let proton = cmd.iter().any(|a| a.contains("/proton") || a.ends_with("proton"));
-    let ctx = Ctx::from_status(appid, &status(l.dgpu), fg, proton);
+    let mut ctx = Ctx::from_status(appid, &status(l.dgpu), l.fg_multiplier(lsfg), proton);
+    ctx.missing_engine = l.open_fg_on() && l.engine.tool().is_some_and(|t| !fglayers::state(t).installed());
     let mut plan = launch::plan(&l, &ctx, cmd);
     // The overlay reads its config from the file the plan names; write it from the current settings.
     if l.hud != Hud::Off
@@ -65,12 +65,28 @@ pub fn run(cmd: Vec<String>) -> ! {
     for n in &plan.notes {
         eprintln!("steamtimizer: {n}");
     }
-    let err = Command::new(&plan.argv[0]).args(&plan.argv[1..]).envs(plan.env.iter().map(|(k, v)| (k, v))).exec();
+    let err = exec(Command::new(&plan.argv[0]).args(&plan.argv[1..]).envs(plan.env.iter().map(|(k, v)| (k, v))));
     // Only reached if the program couldn't start. Fall back to the plain command once.
     eprintln!("steamtimizer: couldn't start {}: {err}", plan.argv[0]);
     if plan.argv != cmd {
-        let err = Command::new(&cmd[0]).args(&cmd[1..]).exec();
+        let err = exec(Command::new(&cmd[0]).args(&cmd[1..]));
         eprintln!("steamtimizer: couldn't start {}: {err}", cmd[0]);
     }
     std::process::exit(127)
+}
+
+/// Become the game (Unix), so Steam sees the game's own process. Returns only if it couldn't start.
+#[cfg(unix)]
+fn exec(c: &mut Command) -> std::io::Error {
+    use std::os::unix::process::CommandExt;
+    c.exec()
+}
+
+/// Windows has no exec: start the game, wait for it, and exit with its code. Returns only if it couldn't start.
+#[cfg(not(unix))]
+fn exec(c: &mut Command) -> std::io::Error {
+    match c.status() {
+        Ok(s) => std::process::exit(s.code().unwrap_or(1)),
+        Err(e) => e,
+    }
 }

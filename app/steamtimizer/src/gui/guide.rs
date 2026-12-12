@@ -70,6 +70,7 @@ pub fn view(app: &App) -> Element<'_, Message> {
             p("lsfg-vk is a Vulkan layer: Vulkan loads it into every game by itself, Windows games under Proton included. It switches on only when its config names the game that started, and Steamtimizer names each game by its Steam App ID."),
             pipeline.into(),
             p("Lossless Scaling's code makes the frames, so it must be installed on Steam (its 'lsfg-vk' beta branch for lsfg-vk 2.x). You never run it."),
+            p("No Lossless Scaling? Pick OpenFG or FrameFlux as the game's engine instead: free, open-source layers that Steamtimizer installs for you in one click (Settings → Frame generation engines). The launcher switches them on, so they need it in the game's launch options."),
         ]),
         card("3", "What changes live, and what needs a restart", vec![
             p("lsfg-vk picks the game's profile once, at start. While the game runs it reloads multiplier, pause, flow scale and performance mode, so you can tune those in-game."),

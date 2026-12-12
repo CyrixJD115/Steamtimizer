@@ -5,14 +5,25 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub fn home() -> PathBuf {
-    env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
+    env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"))
 }
 
+/// An XDG folder on Linux. On Windows: %APPDATA% for config, %LOCALAPPDATA% for the rest.
 fn xdg(var: &str, fallback: &str) -> PathBuf {
     match env::var_os(var) {
         Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ if cfg!(windows) => {
+            let win = if var == "XDG_CONFIG_HOME" { "APPDATA" } else { "LOCALAPPDATA" };
+            env::var_os(win).map(PathBuf::from).unwrap_or_else(|| home().join(fallback))
+        }
         _ => home().join(fallback),
     }
+}
+
+/// Open a file, folder or web page with the desktop's default program.
+pub fn open(target: &std::ffi::OsStr) {
+    let prog = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let _ = std::process::Command::new(prog).arg(target).spawn();
 }
 
 /// lsfg-vk's config file, found the way lsfg-vk finds it: `LSFGVK_CONFIG`, then `$XDG_CONFIG_HOME/lsfg-vk/conf.toml`,

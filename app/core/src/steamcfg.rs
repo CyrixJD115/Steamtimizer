@@ -24,6 +24,15 @@ pub fn is_launcher(word: &str) -> bool {
     word.trim_matches(['"', '\'']).ends_with("/steamtimizer-launch")
 }
 
+/// This program as the launcher should call it: the AppImage file itself when running from one (the path of the binary
+/// inside changes with every start), else the binary.
+pub fn self_exe() -> Result<PathBuf> {
+    match std::env::var_os("APPIMAGE") {
+        Some(p) if !p.is_empty() && Path::new(&p).is_file() => Ok(PathBuf::from(p)),
+        _ => Ok(std::env::current_exe()?),
+    }
+}
+
 /// (Re)write the launcher so it points at `exe` (this binary). Cheap; done whenever the window opens.
 pub fn write_launcher(exe: &Path) -> Result<PathBuf> {
     let p = launcher_path();
@@ -196,6 +205,13 @@ pub fn argv_words(s: &str) -> Vec<String> {
 
 /// Is the Steam client running? (Its launch options can't be edited safely while it is.)
 pub fn steam_running() -> bool {
+    if cfg!(windows) {
+        // tasklist prints the image name only when a process matches the filter.
+        return std::process::Command::new("tasklist")
+            .args(["/FI", "IMAGENAME eq steam.exe", "/NH"])
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).to_ascii_lowercase().contains("steam.exe"));
+    }
     fs::read_dir("/proc").is_ok_and(|rd| {
         rd.flatten().any(|e| fs::read_to_string(e.path().join("comm")).is_ok_and(|c| matches!(c.trim(), "steam" | "steamwebhelper")))
     })
@@ -408,6 +424,9 @@ pub fn launch_options(appid: u32) -> Vec<(PathBuf, String)> {
 /// Add or remove Steamtimizer's launcher in a game's launch options, for every account that has the game. Steam must be
 /// closed. Each changed file is backed up first. Returns how many accounts changed.
 pub fn set_launcher(appid: u32, on: bool) -> Result<usize> {
+    if !cfg!(target_os = "linux") {
+        anyhow::bail!("the launcher is a Linux shell script; on this system the launch settings don't apply");
+    }
     if steam_running() {
         bail!("Steam is running; it would overwrite the change. Close Steam first, or copy the line into the game's launch options.");
     }

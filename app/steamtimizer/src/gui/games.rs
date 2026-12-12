@@ -4,6 +4,7 @@ use iced::border::{self, Radius};
 use iced::widget::{button, column, container, image, pick_list, row, scrollable, space, text, text_input};
 use iced::{Alignment, ContentFit, Element, Length, Rectangle};
 
+use steamtimizer_core::launch::Engine;
 use steamtimizer_core::steam::Game;
 use steamtimizer_core::util::{ago, human_size};
 
@@ -15,6 +16,11 @@ const CARD_W: f32 = 196.0;
 const CARD_IMG_H: f32 = 92.0;
 const PANEL_W: f32 = 430.0;
 
+/// Shown on top of the game list in the Windows build.
+pub const WINDOWS_NOTE: &str = "EXPERIMENTAL Windows build. Frame generation here uses Linux Vulkan layers (lsfg-vk, OpenFG, FrameFlux) and \
+     the launcher is a Linux script, so on Windows Steamtimizer only shows your games and settings. For frame generation on \
+     Windows, use the Lossless Scaling app's own per-game profiles.";
+
 fn shown(app: &App) -> Vec<&Game> {
     let q = app.search.trim().to_lowercase();
     let mut v: Vec<&Game> = app
@@ -23,8 +29,8 @@ fn shown(app: &App) -> Vec<&Game> {
         .filter(|g| q.is_empty() || g.name.to_lowercase().contains(&q) || g.appid.to_string() == q)
         .filter(|g| match app.filter {
             Filter::All => true,
-            Filter::On => app.settings_for(g.appid).is_some(),
-            Filter::Off => app.settings_for(g.appid).is_none(),
+            Filter::On => app.fg_on(g.appid),
+            Filter::Off => !app.fg_on(g.appid),
             Filter::Running => app.running.contains(&g.appid),
         })
         .collect();
@@ -32,7 +38,7 @@ fn shown(app: &App) -> Vec<&Game> {
         Sort::Recent => {}
         Sort::Name => v.sort_by_key(|g| g.name.to_lowercase()),
         Sort::Size => v.sort_by_key(|g| std::cmp::Reverse(g.size_bytes)),
-        Sort::FgFirst => v.sort_by_key(|g| app.settings_for(g.appid).is_none()),
+        Sort::FgFirst => v.sort_by_key(|g| !app.fg_on(g.appid)),
     }
     v
 }
@@ -85,7 +91,10 @@ pub fn view(app: &App) -> Element<'_, Message> {
     };
 
     let mut problems = column![].spacing(8);
-    if let Some(p) = app.status.problem() {
+    if cfg!(windows) {
+        problems = problems
+            .push(container(text(WINDOWS_NOTE).size(13).color(AMBER)).padding([10, 14]).width(Length::Fill).style(style::chip(AMBER)));
+    } else if let Some(p) = app.status.problem() {
         problems = problems.push(container(text(p).size(13).color(AMBER)).padding([10, 14]).width(Length::Fill).style(style::chip(AMBER)));
     }
     if let Err(e) = &app.cfg {
@@ -172,10 +181,13 @@ fn initials(name: &str) -> String {
 
 fn card<'a>(app: &'a App, g: &'a Game) -> Element<'a, Message> {
     let mut chips = row![].spacing(5).align_y(Alignment::Center);
-    chips = chips.push(match app.settings_for(g.appid) {
-        Some(s) if s.paused() => chip_small("PAUSED", AMBER),
-        Some(s) => chip_small(format!("FG {}", s.summary()), ACCENT),
-        None => chip_small("off", FAINT),
+    let l = app.launch_for(g.appid);
+    chips = chips.push(match (l.engine, app.settings_for(g.appid)) {
+        (Engine::Lsfg, Some(s)) if s.paused() => chip_small("PAUSED", AMBER),
+        (Engine::Lsfg, Some(s)) => chip_small(format!("FG {}", s.summary()), ACCENT),
+        (Engine::Lsfg, None) => chip_small("off", FAINT),
+        (e, _) if l.open_fg.enabled => chip_small(format!("{} {}x", e.label(), l.open_fg.multiplier), ACCENT),
+        (e, _) => chip_small(format!("{} off", e.label()), FAINT),
     });
     if app.with_launcher.contains(&g.appid) {
         chips = chips.push(chip_small("LAUNCHER", BLUE));

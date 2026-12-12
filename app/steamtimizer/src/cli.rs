@@ -4,6 +4,8 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+use steamtimizer_core::fglayers::{self, Tool};
+use steamtimizer_core::launch::Engine;
 use steamtimizer_core::lsfg::{self, Config, PRESETS, Settings};
 use steamtimizer_core::steam::{self, Game};
 use steamtimizer_core::{bench, detect, diag, launch, mangohud, steamcfg, util};
@@ -12,7 +14,7 @@ use steamtimizer_core::{bench, detect, diag, launch, mangohud, steamcfg, util};
 #[command(
     name = "steamtimizer",
     version,
-    about = "One-click lsfg-vk frame generation for your Steam games. Run with no command for the window."
+    about = "Frame generation for your Steam games: lsfg-vk, or the open-source OpenFG and FrameFlux. Run with no command for the window."
 )]
 pub struct Cli {
     /// Use this lsfg-vk config file instead of ~/.config/lsfg-vk/conf.toml.
@@ -94,22 +96,37 @@ pub enum Cmd {
     },
     /// Show what's installed and where the config is.
     Status,
+    /// Show the open-source frame-generation engines (OpenFG, FrameFlux) and whether they're installed.
+    Engines,
+    /// Install an open-source engine for your user, or update it: openfg (built from source) or frameflux (prebuilt).
+    Install {
+        /// openfg or frameflux.
+        engine: String,
+    },
+    /// Remove an engine installed with `steamtimizer install`.
+    Uninstall {
+        /// openfg or frameflux.
+        engine: String,
+    },
     /// List your installed Steam games and their frame generation.
     List,
     /// Turn frame generation on for a game, or change its settings.
     On {
         /// App ID or (part of) the game's name.
         game: String,
+        /// lsfg-vk (default), openfg or frameflux. OpenFG and FrameFlux need the launcher.
+        #[arg(long)]
+        engine: Option<String>,
         /// Quality, Balanced, Smooth or "Max FPS".
         #[arg(long)]
         preset: Option<String>,
-        /// Frames shown per rendered frame, 2-20 (1 pauses frame generation, live).
+        /// Frames shown per rendered frame: lsfg-vk 2-20 (1 pauses, live), OpenFG 2-4, FrameFlux 2-6.
         #[arg(long)]
         mult: Option<u32>,
         /// Motion-estimate resolution, 0.25-1.0.
         #[arg(long)]
         flow: Option<f32>,
-        /// Use the lighter model (true/false).
+        /// Use the lighter model (true/false). FrameFlux: its "performance" profile.
         #[arg(long)]
         perf: Option<bool>,
     },
@@ -163,6 +180,9 @@ pub fn run(cmd: Cmd) -> Result<()> {
             }
             let t = &s.tools;
             println!("gamescope / MangoHud / GameMode: {} / {} / {}", yes(t.gamescope), yes(t.mangohud), yes(t.gamemode));
+            for t in Tool::ALL {
+                println!("{:<19}{}", format!("{t}:"), fglayers::state(t).describe());
+            }
             println!("Launcher:          {}", steamcfg::launcher_path().display());
             println!("Config:            {}", path.display());
             println!("Steam libraries:   {}", steam::libraries().iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", "));
@@ -170,13 +190,47 @@ pub fn run(cmd: Cmd) -> Result<()> {
                 println!("\n{p}");
             }
         }
+        Cmd::Engines => {
+            for t in Tool::ALL {
+                println!("{t} ({}, {})", t.license(), t.url());
+                println!("  {}", fglayers::state(t).describe());
+                if !fglayers::state(t).installed() {
+                    println!("  install: steamtimizer install {}  ({})", t.id(), t.how());
+                }
+                if t == Tool::OpenFg {
+                    let missing = fglayers::build_tools_missing();
+                    if !missing.is_empty() {
+                        println!("  needs build tools: {}. {}", missing.join(", "), fglayers::build_tools_hint());
+                    }
+                }
+            }
+        }
+        Cmd::Install { engine } => {
+            let t = tool_arg(&engine)?;
+            let r = fglayers::install(t, "Steamtimizer", &mut |s| println!("{s}…"))?;
+            println!("{t} {} installed: {}", r.version, r.library.display());
+            println!("Use it per game: steamtimizer on <game> --engine {}", t.id());
+        }
+        Cmd::Uninstall { engine } => {
+            let t = tool_arg(&engine)?;
+            if !fglayers::state(t).installed() {
+                println!("{t} isn't installed.");
+                return Ok(());
+            }
+            fglayers::uninstall(t)?;
+            println!("{t} removed.");
+        }
         Cmd::List => {
             let cfg = Config::load(&path)?;
+            let store = launch::Store::load().unwrap_or_default();
             let running = steam::running_appids();
             for g in steam::scan() {
-                let fg = match cfg.profile_for(g.appid) {
-                    Some(i) => format!("ON  {}  [{}]", cfg.profiles[i].settings.summary(), cfg.profiles[i].name),
-                    None => "off".into(),
+                let l = store.get(g.appid);
+                let fg = match (l.engine, cfg.profile_for(g.appid)) {
+                    (Engine::Lsfg, Some(i)) => format!("ON  {}  [{}]", cfg.profiles[i].settings.summary(), cfg.profiles[i].name),
+                    (Engine::Lsfg, None) => "off".into(),
+                    (e, _) if l.open_fg.enabled => format!("ON  {}  [{e}]", l.open_fg.summary()),
+                    (e, _) => format!("off  [{e}]"),
                 };
                 let run = if running.contains(&g.appid) { "  (running)" } else { "" };
                 let name: String =
@@ -184,9 +238,24 @@ pub fn run(cmd: Cmd) -> Result<()> {
                 println!("{:>8}  {name:<44}  {fg}{run}", g.appid);
             }
         }
-        Cmd::On { game, preset, mult, flow, perf } => {
+        Cmd::On { game, engine, preset, mult, flow, perf } => {
             let games = steam::scan();
             let g = find_game(&games, &game)?;
+            let mut store = launch::Store::load()?;
+            let mut l = store.get(g.appid);
+            let e = match engine.as_deref() {
+                Some(x) => Engine::parse(x).ok_or_else(|| anyhow::anyhow!("--engine must be lsfg-vk, openfg or frameflux"))?,
+                None => l.engine,
+            };
+            if e != Engine::Lsfg {
+                return open_on(g, e, mult, perf, preset, flow);
+            }
+            if l.engine != Engine::Lsfg {
+                l.engine = Engine::Lsfg;
+                l.open_fg.enabled = false;
+                store.set(g.appid, l);
+                store.save()?;
+            }
             let mut cfg = Config::load(&path)?;
             let mut s: Settings = cfg.settings_for(g.appid).unwrap_or(PRESETS[0].settings);
             if let Some(p) = preset {
@@ -218,6 +287,17 @@ pub fn run(cmd: Cmd) -> Result<()> {
         Cmd::Off { game } => {
             let games = steam::scan();
             let g = find_game(&games, &game)?;
+            let mut store = launch::Store::load()?;
+            let mut l = store.get(g.appid);
+            if l.engine != Engine::Lsfg {
+                let was = l.open_fg.enabled;
+                l.open_fg.enabled = false;
+                let e = l.engine;
+                store.set(g.appid, l);
+                store.save()?;
+                println!("{}: frame generation {} ({e})", g.name, if was { "OFF" } else { "was already off" });
+                return Ok(());
+            }
             let mut cfg = Config::load(&path)?;
             if cfg.profile_for(g.appid).is_none() {
                 println!("{}: frame generation was already off", g.name);
@@ -257,8 +337,8 @@ pub fn run(cmd: Cmd) -> Result<()> {
             }
             store.set(g.appid, l.clone());
             store.save()?;
-            let fg = Config::load(&util::lsfg_config_path()).ok().and_then(|c| c.settings_for(g.appid)).map(|s| s.multiplier);
-            let ctx = launch::Ctx::from_status(g.appid, &detect::detect(), fg, g.proton);
+            let lsfg = Config::load(&util::lsfg_config_path()).ok().and_then(|c| c.settings_for(g.appid)).map(|s| s.multiplier);
+            let ctx = launch::Ctx::from_status(g.appid, &detect::detect(), l.fg_multiplier(lsfg), g.proton);
             if l.hud == launch::Hud::Off {
                 println!("{}: MangoHud overlay off. Remove the MangoHud part from its Steam launch options.", g.name);
                 return Ok(());
@@ -272,7 +352,7 @@ pub fn run(cmd: Cmd) -> Result<()> {
             let games = steam::scan();
             let g = find_game(&games, &game)?;
             // The line we print or write names the launcher script, so make sure it exists and points here.
-            steamcfg::write_launcher(&std::env::current_exe()?)?;
+            steamcfg::write_launcher(&steamcfg::self_exe()?)?;
             match action.as_str() {
                 "show" => {
                     let opts = steamcfg::launch_options(g.appid);
@@ -347,6 +427,56 @@ pub fn run(cmd: Cmd) -> Result<()> {
                 _ => println!("lsfg-vk did not load for that launch (no profile matched, or the game isn't Vulkan)."),
             }
         }
+    }
+    Ok(())
+}
+
+fn tool_arg(s: &str) -> Result<Tool> {
+    Tool::parse(s).ok_or_else(|| anyhow::anyhow!("unknown engine \"{s}\"; one of: openfg, frameflux"))
+}
+
+/// `on` for OpenFG / FrameFlux: settings in Steamtimizer's launch settings, applied by the launcher.
+fn open_on(g: &Game, e: Engine, mult: Option<u32>, perf: Option<bool>, preset: Option<String>, flow: Option<f32>) -> Result<()> {
+    if preset.is_some() || flow.is_some() {
+        bail!("--preset and --flow are lsfg-vk settings; {e} takes --mult and --perf");
+    }
+    let mut store = launch::Store::load()?;
+    let mut l = store.get(g.appid);
+    if let Some(m) = mult
+        && !(2..=e.max_mult()).contains(&m)
+    {
+        bail!("{e} takes --mult 2-{}", e.max_mult());
+    }
+    let path = util::lsfg_config_path();
+    let mut cfg = Config::load(&path)?;
+    let lsfg_mult = cfg.settings_for(g.appid).map(|s| s.multiplier);
+    if lsfg_mult.is_some() {
+        cfg.disable_game(g.appid)?;
+        cfg.save(true)?;
+        println!("{}: lsfg-vk profile removed (one frame generator per game)", g.name);
+    }
+    if l.engine != e {
+        l.open_fg.multiplier = lsfg_mult.unwrap_or(l.open_fg.multiplier);
+    }
+    l.engine = e;
+    l.open_fg.enabled = true;
+    if let Some(m) = mult {
+        l.open_fg.multiplier = m;
+    }
+    l.open_fg.multiplier = l.open_fg.multiplier.clamp(2, e.max_mult());
+    if let Some(p) = perf {
+        l.open_fg.performance = p;
+    }
+    store.set(g.appid, l.clone());
+    store.save()?;
+    println!("{}: frame generation ON with {e}, {}", g.name, l.open_fg.summary());
+    if let Some(t) = e.tool()
+        && !fglayers::state(t).installed()
+    {
+        println!("note: {t} isn't installed yet: steamtimizer install {}", t.id());
+    }
+    if !steamcfg::games_with_launcher().contains(&g.appid) {
+        println!("note: {e} is switched on by the launcher: steamtimizer launcher \"{}\" on (with Steam closed)", g.appid);
     }
     Ok(())
 }

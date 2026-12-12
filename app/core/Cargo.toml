@@ -1,6 +1,6 @@
 [package]
 name = "steamtimizer-core"
-description = "Steamtimizer core: Steam library scan, lsfg-vk config editing, install detection"
+description = "Steamtimizer core: Steam library scan, lsfg-vk config editing, install detection, OpenFG/FrameFlux installer"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,3 +11,5 @@ anyhow.workspace = true
 toml_edit.workspace = true
 serde.workspace = true
 toml.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

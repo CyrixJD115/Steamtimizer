@@ -1,0 +1,168 @@
+name: Release
+
+# Push a version tag and the GitHub release publishes itself (GitHub releases only; nothing goes anywhere else):
+#   tools/release.py prepare 0.2.0 --commit && git push origin HEAD v0.2.0
+#
+#   1. check   the tag matches app/Cargo.toml and CHANGELOG.md has a [0.2.0] section
+#   2. build   Linux AppImage (the supported build) and Windows portable exe (EXPERIMENTAL), in parallel
+#   3. GitHub  release with the notes from CHANGELOG.md, the AppImage (+ .zsync), the exe and SHA256SUMS
+#
+# Re-run for an existing tag from the Actions tab: "Run workflow", give the tag.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to (re)publish, e.g. v0.2.0"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  check:
+    name: Check version and notes
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      version: ${{ steps.v.outputs.version }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+      - id: v
+        name: Tag must match app/Cargo.toml and have CHANGELOG notes
+        run: |
+          TAG="v${TAG#v}"
+          VERSION="${TAG#v}"
+          CARGO_VERSION="$(python3 -I tools/release.py version)"
+          if [ "$VERSION" != "$CARGO_VERSION" ]; then
+            echo "::error::Tag $TAG does not match app/Cargo.toml ($CARGO_VERSION). Use tools/release.py prepare $VERSION."
+            exit 1
+          fi
+          python3 -I tools/release.py notes "$VERSION" > notes-body.md
+          case "$VERSION" in *-*) PRE=true ;; *) PRE=false ;; esac
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "prerelease=$PRE"
+          } >> "$GITHUB_OUTPUT"
+          echo "### Steamtimizer $VERSION (pre-release: $PRE)" >> "$GITHUB_STEP_SUMMARY"
+          cat notes-body.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notes
+          path: notes-body.md
+
+  linux:
+    name: Linux AppImage
+    needs: check
+    # The oldest supported Ubuntu: the AppImage needs glibc at least as new as the build machine's.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.check.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+      - name: Packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y zsync libwayland-dev libxkbcommon-dev libx11-dev libvulkan-dev
+      - name: Tests
+        run: cargo test --locked --manifest-path app/Cargo.toml
+      - name: Build the AppImage
+        run: app/packaging/make-appimage.sh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            dist/Steamtimizer-*.AppImage
+            dist/Steamtimizer-*.AppImage.zsync
+          if-no-files-found: error
+
+  windows:
+    name: Windows exe (experimental)
+    needs: check
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.check.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+      - name: Build
+        run: cargo build --release --locked --manifest-path app/Cargo.toml
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item app/target/release/steamtimizer.exe "dist/Steamtimizer-$env:VERSION-windows-x64-EXPERIMENTAL.exe"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  github:
+    name: GitHub release
+    needs: [check, linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.check.outputs.tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+      PRE: ${{ needs.check.outputs.prerelease }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - name: Release notes and checksums
+        run: |
+          APPIMAGE="Steamtimizer-$VERSION-x86_64.AppImage"
+          EXE="Steamtimizer-$VERSION-windows-x64-EXPERIMENTAL.exe"
+          sha256sum "$APPIMAGE" "$APPIMAGE.zsync" "$EXE" > SHA256SUMS.txt
+          {
+            echo "## Download"
+            echo
+            echo "| | File | |"
+            echo "|---|---|---|"
+            echo "| **Linux** (supported) | \`$APPIMAGE\` | Any desktop distro and Steam Deck. Make it executable (\`chmod +x\`, or Properties > \"Allow executing\"), then run it. Keep it in one place once a game uses the launcher. |"
+            echo "| Windows (**experimental**) | \`$EXE\` | Portable, nothing to install. Starts and lists your Steam games; frame generation (lsfg-vk, OpenFG, FrameFlux) and the launcher are Linux-only. |"
+            echo
+            echo "Unofficial. Not affiliated with Valve, Lossless Scaling, or the lsfg-vk, OpenFG or FrameFlux projects. lsfg-vk needs your own copy of Lossless Scaling; OpenFG and FrameFlux install from inside the app."
+            echo
+            echo "## Changes"
+            echo
+            cat notes-body.md
+          } > release-notes.md
+      - name: Publish
+        run: |
+          FLAGS=()
+          if [ "$PRE" = "true" ]; then FLAGS+=(--prerelease); fi
+          FILES=("Steamtimizer-$VERSION-x86_64.AppImage" "Steamtimizer-$VERSION-x86_64.AppImage.zsync" "Steamtimizer-$VERSION-windows-x64-EXPERIMENTAL.exe" SHA256SUMS.txt)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release edit "$TAG" --title "Steamtimizer $VERSION" --notes-file release-notes.md "${FLAGS[@]}"
+            gh release upload "$TAG" "${FILES[@]}" --clobber
+          else
+            gh release create "$TAG" --title "Steamtimizer $VERSION" --notes-file release-notes.md --verify-tag "${FLAGS[@]}" "${FILES[@]}"
+          fi

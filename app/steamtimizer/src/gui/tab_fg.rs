@@ -1,17 +1,156 @@
-//! The game panel's Frame gen tab: the lsfg-vk profile (on/off, pause, presets, multiplier, quality, advanced).
+//! The game panel's Frame gen tab: the engine (lsfg-vk, OpenFG or FrameFlux), then for lsfg-vk its profile (on/off, pause,
+//! presets, multiplier, quality, advanced), and for OpenFG / FrameFlux their launcher settings and a one-click install.
 
 use iced::widget::{button, column, container, row, slider, space, text, toggler};
 use iced::{Alignment, Element, Length};
 
 use steamtimizer_core::detect::base_fps;
+use steamtimizer_core::fglayers::{State, Tool};
+use steamtimizer_core::launch::Engine;
 use steamtimizer_core::lsfg::{MAX_MULT, MIN_FLOW, PRESETS};
 use steamtimizer_core::steam::Game;
 
 use super::style::{self, *};
 use super::widgets::{btn, hint, section, seg, toggle_row, warn};
-use super::{App, Message};
+use super::{App, Message, Tab};
 
 pub fn view<'a>(app: &'a App, g: &'a Game) -> Element<'a, Message> {
+    let l = app.launch_for(g.appid);
+    let engines: Vec<(Engine, String)> = Engine::ALL
+        .into_iter()
+        .map(|e| {
+            let missing = e.tool().is_some_and(|t| !app.layer_state(t).installed());
+            (e, if missing { format!("{e} ↓") } else { e.to_string() })
+        })
+        .collect();
+    let blurb = match l.engine {
+        Engine::Lsfg => "Lossless Scaling's frame generation (needs your copy of Lossless Scaling). Works without the launcher.",
+        Engine::OpenFg => "Open source (MIT), AMD FidelityFX optical flow, 2x–4x. Free; switched on by the launcher.",
+        Engine::FrameFlux => "Open source (LGPL-2.1), 2x–6x. Free; switched on by the launcher.",
+    };
+    let pick = section("ENGINE", column![seg(&engines, l.engine, Message::Engine), hint(blurb)].spacing(8));
+    let rest = match l.engine {
+        Engine::Lsfg => lsfg_view(app, g),
+        e => open_view(app, g, e),
+    };
+    column![pick, rest].spacing(16).into()
+}
+
+/// Install / progress card for an open-source layer that isn't installed yet.
+pub fn install_card<'a>(app: &'a App, t: Tool) -> Element<'a, Message> {
+    let mut c = column![text(format!("{t} isn't installed")).size(15).font(BOLD), hint(t.how()),].spacing(8);
+    match &app.installing {
+        Some((x, step)) if *x == t => c = c.push(text(format!("⏳ {step}")).size(13).color(ACCENT)),
+        busy => {
+            c = c.push(
+                row![
+                    btn(format!("Install {t}"), busy.is_none().then_some(Message::ToolInstall(t)), primary),
+                    btn("Project page", Some(Message::Open(t.url().into())), ghost),
+                ]
+                .spacing(8),
+            );
+        }
+    }
+    if t == Tool::OpenFg {
+        let missing = steamtimizer_core::fglayers::build_tools_missing();
+        if !missing.is_empty() {
+            c = c.push(warn(format!(
+                "Missing build tools: {}. Install them first: {}",
+                missing.join(", "),
+                steamtimizer_core::fglayers::build_tools_hint()
+            )));
+        }
+    }
+    container(c).padding(14).width(Length::Fill).style(style::card).into()
+}
+
+fn open_view<'a>(app: &'a App, g: &'a Game, e: Engine) -> Element<'a, Message> {
+    let l = app.launch_for(g.appid);
+    let f = l.open_fg;
+    let t = e.tool().expect("open-source engine");
+    let installed = app.layer_state(t).installed();
+    let mut body = column![].spacing(16);
+    if !installed {
+        body = body.push(install_card(app, t));
+    } else if let State::External(_) = app.layer_state(t) {
+        body = body.push(hint(format!("{t} is installed outside Steamtimizer (a package or its own script); it's used as is.")));
+    }
+
+    let toggle = container(
+        row![
+            column![
+                text("Frame generation").size(16).font(BOLD),
+                text(if f.enabled {
+                    format!("On: the launcher switches {e} on when this game starts.")
+                } else {
+                    format!("Off: {e} leaves this game alone.")
+                })
+                .size(12)
+                .color(MUTED),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            toggler(f.enabled).on_toggle(Message::OpenFgOn).size(24),
+        ]
+        .align_y(Alignment::Center),
+    )
+    .padding(14)
+    .style(if f.enabled { card_hi } else { style::card });
+    body = body.push(toggle);
+
+    if !app.with_launcher.contains(&g.appid) {
+        body = body.push(
+            column![
+                warn(format!("{e} is switched on by Steamtimizer's launcher, which isn't in this game's Steam launch options yet.")),
+                row![btn("Set up the launcher", Some(Message::Tab(Tab::Launch)), amber)],
+            ]
+            .spacing(8),
+        );
+    }
+    if app.running.contains(&g.appid) {
+        body = body.push(warn("The game is running: changes here take effect the next time it starts."));
+    }
+
+    let quick: Vec<(u32, String)> = (2..=e.max_mult()).map(|m| (m, format!("{m}x"))).collect();
+    let mut mult = column![seg(&quick, f.multiplier.clamp(2, e.max_mult()), Message::OpenFgMult)].spacing(8);
+    mult = mult.push(hint(match app.status.refresh() {
+        Some(hz) => format!(
+            "{}x: {} frame(s) generated for each real one. On your {hz} Hz screen the game should hold {} fps (the Scaling & launch tab's auto cap does that). {e} is told your refresh rate and shows no more than that.",
+            f.multiplier,
+            f.multiplier - 1,
+            base_fps(hz, f.multiplier)
+        ),
+        None => format!("{}x: {} frame(s) generated for each real one.", f.multiplier, f.multiplier - 1),
+    }));
+    body = body.push(section("MULTIPLIER", mult));
+    body = body.push(section(
+        "QUALITY",
+        toggle_row(
+            "Performance mode",
+            match e {
+                Engine::OpenFg => "Half-resolution motion search: about twice as fast, softer edges.",
+                _ => "FrameFlux's \"performance\" profile instead of \"quality\": cheaper, rougher.",
+            },
+            f.performance,
+            Message::OpenFgPerf,
+        ),
+    ));
+    body = body.push(section(
+        "GOOD TO KNOW",
+        column![
+            hint(match e {
+                Engine::OpenFg => "A preview release, tested on AMD RDNA3 cards; NVIDIA and Intel are expected to work but unconfirmed.",
+                _ => "Experimental, with no published test results. On first start it writes a frameflux.ini into the game's folder.",
+            }),
+            hint("lsfg-vk is kept out of this game while another engine is chosen, so frames are never generated twice."),
+            hint("Online games with anti-cheat: a layer runs inside the game. Try single player first."),
+        ]
+        .spacing(6),
+    ));
+    body.into()
+}
+
+fn lsfg_view<'a>(app: &'a App, g: &'a Game) -> Element<'a, Message> {
     let shown = app.shown_settings(g.appid);
     let on = shown.is_some();
     let paused = shown.is_some_and(|s| s.paused());

@@ -14,6 +14,7 @@
 pub mod bench;
 pub mod detect;
 pub mod diag;
+pub mod fglayers;
 pub mod launch;
 pub mod lsfg;
 pub mod mangohud;

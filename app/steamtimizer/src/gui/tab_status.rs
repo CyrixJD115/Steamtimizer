@@ -12,10 +12,29 @@ use super::style::*;
 use super::widgets::{btn, card, hint, mono_box, section, warn};
 use super::{App, Message, Tab};
 
+/// The open-source engine a launch used, from its recorded variables: (name, switched on).
+fn open_engine(rec: &diag::LaunchRecord) -> Option<(&'static str, bool)> {
+    let has = |k: &str| rec.env.iter().any(|(ek, v)| ek == k && v == "1");
+    if has("OPENFG_ENABLE") {
+        Some(("OpenFG", true))
+    } else if has("ENABLE_FRAMEFLUX") {
+        Some(("FrameFlux", true))
+    } else if has("DISABLE_LSFGVK") {
+        Some(("", false))
+    } else {
+        None
+    }
+}
+
 /// One line verdict on a launch: (text, colour).
 pub fn verdict(appid: u32, rec: &diag::LaunchRecord) -> (String, iced::Color) {
     if let Some(e) = &rec.error {
         return (format!("Launcher problem, game started unchanged: {e}"), RED);
+    }
+    match open_engine(rec) {
+        Some((name, true)) => return (format!("Started with {name} switched on"), GREEN),
+        Some((_, false)) => return ("Started without frame generation (another engine chosen, switched off)".into(), MUTED),
+        None => {}
     }
     match diag::lsfg_report(appid) {
         Some(r) if r.loaded => (
@@ -49,8 +68,14 @@ pub fn view<'a>(app: &'a App, g: &'a Game) -> Element<'a, Message> {
     let mut top =
         column![text(format!("Last start: {} ago", ago_short(rec.time))).size(13).color(MUTED), text(line).size(15).color(colour)]
             .spacing(6);
-    let report = diag::lsfg_report(g.appid);
+    let report = if open_engine(rec).is_some() { None } else { diag::lsfg_report(g.appid) };
     match &report {
+        _ if open_engine(rec).is_some() => {
+            top = top.push(hint(
+                "OpenFG and FrameFlux don't write a log Steamtimizer reads, so this shows what the launcher switched on. \
+             If frames don't look smoother: is the game Vulkan / DXVK / VKD3D, and is the layer installed (Settings)?",
+            ))
+        }
         Some(r) if r.loaded => {
             if r.reloads > 0 {
                 top = top.push(hint(format!("Settings were reloaded live {} time(s) during that session.", r.reloads)));

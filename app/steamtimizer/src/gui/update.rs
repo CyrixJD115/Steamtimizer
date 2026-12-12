@@ -4,12 +4,13 @@ use std::time::{Duration, Instant};
 
 use iced::{Task, window};
 
-use steamtimizer_core::launch::{self, Launch};
+use steamtimizer_core::fglayers::{self, Tool};
+use steamtimizer_core::launch::{self, Engine, Launch};
 use steamtimizer_core::lsfg::{self, Config, PRESETS, Settings};
 use steamtimizer_core::steamcfg::{self, shell_words};
 use steamtimizer_core::{bench, diag, mangohud, steam, util};
 
-use super::{App, Change, LaunchEdit, Message, Page, Tab, ToastKind, mtime};
+use super::{App, Change, LaunchEdit, Message, Page, Tab, ToastKind, ToolEvent, mtime};
 
 /// Run blocking work on a thread and hand the result back to iced.
 fn background<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> impl Future<Output = T> {
@@ -143,11 +144,133 @@ impl App {
                 self.args_text.clear();
             }
         }
+        self.save_launch(id, l);
+    }
+
+    /// Save a game's launch settings (and keep its MangoHud config in step). False if saving failed.
+    fn save_launch(&mut self, id: u32, l: Launch) -> bool {
         self.store.set(id, l);
         if let Err(e) = self.store.save() {
             self.toast(format!("Couldn't save launch settings: {e:#}"), ToastKind::Error);
+            return false;
         }
         self.refresh_mangohud(id);
+        true
+    }
+
+    /// What the selected game still needs for an open-source engine to work, as a sentence to append to a toast.
+    fn engine_needs(&self, id: u32, e: Engine) -> String {
+        let mut v = Vec::new();
+        if let Some(t) = e.tool()
+            && !self.layer_state(t).installed()
+        {
+            v.push(format!("install {t}"));
+        }
+        if !self.with_launcher.contains(&id) {
+            v.push("add the launcher (Scaling & launch tab)".to_string());
+        }
+        if v.is_empty() { String::new() } else { format!(" To use it: {}.", v.join(" and ")) }
+    }
+
+    /// Switch the selected game to another frame-generation engine, keeping it on if it was on.
+    fn set_engine(&mut self, e: Engine) {
+        let Some(g) = self.selected.and_then(|id| self.game(id)).cloned() else { return };
+        let mut l = self.launch_for(g.appid);
+        if l.engine == e {
+            return;
+        }
+        let lsfg = self.settings_for(g.appid);
+        let was_on = match l.engine {
+            Engine::Lsfg => lsfg.is_some(),
+            _ => l.open_fg.enabled,
+        };
+        // Only one frame generator per game: lsfg-vk's profile goes when another engine takes over.
+        if l.engine == Engine::Lsfg && lsfg.is_some() && !self.edit("", |c| c.disable_game(g.appid)) {
+            return;
+        }
+        let from_mult = match l.engine {
+            Engine::Lsfg => lsfg.map(|s| s.multiplier),
+            _ => Some(l.open_fg.multiplier),
+        };
+        l.engine = e;
+        if e == Engine::Lsfg {
+            l.open_fg.enabled = false;
+            if !self.save_launch(g.appid, l) {
+                return;
+            }
+            if was_on {
+                let mut s = PRESETS[0].settings;
+                if let Some(m) = from_mult {
+                    s.multiplier = m.clamp(lsfg::MIN_MULT, lsfg::MAX_MULT);
+                }
+                self.set_selected(s, "frame generation with lsfg-vk", Change::Enable);
+            } else {
+                self.toast(format!("{}: frame generation engine is now lsfg-vk.", g.name), ToastKind::Ok);
+            }
+            return;
+        }
+        l.open_fg.enabled = was_on;
+        if let Some(m) = from_mult.filter(|m| *m >= 2) {
+            l.open_fg.multiplier = m;
+        }
+        l.open_fg.multiplier = l.open_fg.multiplier.clamp(2, e.max_mult());
+        if self.save_launch(g.appid, l) {
+            let needs = self.engine_needs(g.appid, e);
+            let live = if self.running.contains(&g.appid) { " Takes effect next time the game starts." } else { "" };
+            self.toast(format!("{}: frame generation engine is now {e}.{live}{needs}", g.name), ToastKind::Ok);
+        }
+    }
+
+    /// Change the selected game's OpenFG / FrameFlux settings.
+    fn edit_open_fg(&mut self, f: impl FnOnce(&mut launch::OpenFg), what: &str) {
+        let Some(g) = self.selected.and_then(|id| self.game(id)).cloned() else { return };
+        let mut l = self.launch_for(g.appid);
+        f(&mut l.open_fg);
+        l.open_fg.multiplier = l.open_fg.multiplier.clamp(2, l.engine.max_mult());
+        let e = l.engine;
+        let on = l.open_fg.enabled;
+        if self.save_launch(g.appid, l) {
+            let needs = if on { self.engine_needs(g.appid, e) } else { String::new() };
+            let live = if self.running.contains(&g.appid) { " Takes effect next time the game starts." } else { "" };
+            self.toast(format!("{}: {e} {what}.{live}{needs}", g.name), ToastKind::Ok);
+        }
+    }
+
+    /// Install (or update) or remove OpenFG / FrameFlux on a worker thread, reporting each step.
+    fn run_tool(&mut self, t: Tool, remove: bool) -> Task<Message> {
+        if self.installing.is_some() {
+            return Task::none();
+        }
+        self.installing = Some((t, if remove { "Removing…".into() } else { "Starting…".into() }));
+        let (tx, rx) = iced::futures::channel::mpsc::unbounded();
+        std::thread::spawn(move || {
+            let r = if remove {
+                fglayers::uninstall(t).map(|_| String::new())
+            } else {
+                let step = tx.clone();
+                fglayers::install(t, "Steamtimizer", &mut |s| {
+                    let _ = step.unbounded_send(ToolEvent::Step(s.to_string()));
+                })
+                .map(|r| r.version)
+            };
+            let _ = tx.unbounded_send(ToolEvent::Done(r.map_err(|e| format!("{e:#}"))));
+        });
+        Task::run(rx, move |ev| Message::ToolEvent(t, ev))
+    }
+
+    fn tool_event(&mut self, t: Tool, ev: ToolEvent) {
+        match ev {
+            ToolEvent::Step(s) => self.installing = Some((t, s)),
+            ToolEvent::Done(r) => {
+                self.installing = None;
+                self.refresh_layers();
+                match r {
+                    Ok(v) if v.is_empty() => self.toast(format!("{t} removed."), ToastKind::Ok),
+                    Ok(v) => self.toast(format!("{t} {v} is installed. Pick it per game in the Frame gen tab."), ToastKind::Ok),
+                    Err(e) => self.toast(format!("{t}: {e}"), ToastKind::Error),
+                }
+            }
+        }
     }
 
     /// Keep the game's MangoHud config in step with its settings, so a copied launch line (no launcher) shows the latest.
@@ -185,7 +308,7 @@ impl App {
 
     fn set_launcher(&mut self, on: bool) -> Task<Message> {
         let Some(g) = self.selected.and_then(|id| self.game(id)).cloned() else { return Task::none() };
-        if on && let Ok(exe) = std::env::current_exe() {
+        if on && let Ok(exe) = steamcfg::self_exe() {
             let _ = steamcfg::write_launcher(&exe);
         }
         match steamcfg::set_launcher(g.appid, on) {
@@ -312,6 +435,15 @@ impl App {
                     self.toast(format!("{} now has its own profile.{live}", g.name), ToastKind::Ok);
                 }
             }
+            Message::Engine(e) => self.set_engine(e),
+            Message::OpenFgOn(b) => self.edit_open_fg(|f| f.enabled = b, if b { "ON" } else { "off" }),
+            Message::OpenFgMult(m) => self.edit_open_fg(|f| f.multiplier = m, &format!("{m}x")),
+            Message::OpenFgPerf(b) => {
+                self.edit_open_fg(|f| f.performance = b, if b { "performance mode on" } else { "performance mode off" })
+            }
+            Message::ToolInstall(t) => return self.run_tool(t, false),
+            Message::ToolRemove(t) => return self.run_tool(t, true),
+            Message::ToolEvent(t, ev) => self.tool_event(t, ev),
             Message::Launch(e) => self.edit_launch(e),
             Message::Launcher(on) => return self.set_launcher(on),
             Message::BenchGpu(g) => self.bench.gpu = Some(g),
@@ -393,6 +525,7 @@ impl App {
                 self.games = steam::scan();
                 self.load_covers();
                 self.status = steamtimizer_core::detect::detect();
+                self.refresh_layers();
                 self.reload_config();
                 self.with_launcher = steamcfg::games_with_launcher();
                 self.launches = diag::all_launches();
@@ -400,7 +533,7 @@ impl App {
                 self.toast(format!("Found {n} games in {} Steam libraries.", steam::libraries().len()), ToastKind::Info);
             }
             Message::Open(p) => {
-                let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+                util::open(p.as_os_str());
             }
             Message::Copy(s) => {
                 self.toast("Copied. In Steam: right-click the game → Properties → General → Launch options, and paste.", ToastKind::Info);
