@@ -21,7 +21,8 @@ pub fn launcher_path() -> PathBuf {
 
 /// Is this launch-options word Steamtimizer's launcher?
 pub fn is_launcher(word: &str) -> bool {
-    word.trim_matches(['"', '\'']).ends_with("/steamtimizer-launch")
+    let w = word.trim_matches(['"', '\'']);
+    w.ends_with("/steamtimizer-launch") || w.ends_with("\\steamtimizer-launch")
 }
 
 /// This program as the launcher should call it: the AppImage file itself when running from one (the path of the binary
@@ -504,7 +505,7 @@ mod tests {
     fn launch_lines_get_the_launcher_once() {
         let l = line_with_launcher("PROTON_X=1 gamemoderun %command% -dx11");
         assert!(l.starts_with("PROTON_X=1 gamemoderun "), "{l}");
-        assert!(l.ends_with("/steamtimizer-launch %command% -dx11"), "{l}");
+        assert!(l.ends_with(&format!("{}steamtimizer-launch %command% -dx11", std::path::MAIN_SEPARATOR)), "{l}");
         assert_eq!(line_with_launcher(&l), l);
         assert!(line_with_launcher("").ends_with("steamtimizer-launch %command%"));
         let mut back = LaunchLine::parse(&l);

@@ -589,7 +589,7 @@ mod tests {
         let p = plan(&Launch::default(), &ctx(), &["game".into()]);
         assert_eq!(p.argv, vec!["game"]);
         assert_eq!(p.env.len(), 1);
-        assert!(env(&p, "LSFGVK_LOG_FILE").unwrap().ends_with("logs/42.lsfg.log"));
+        assert!(std::path::Path::new(env(&p, "LSFGVK_LOG_FILE").unwrap()).ends_with("logs/42.lsfg.log"));
     }
 
     #[test]

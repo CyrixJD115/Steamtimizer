@@ -63,9 +63,7 @@ jobs:
           workspaces: app
       - name: Build
         run: cargo build --release --locked --manifest-path app/Cargo.toml
-      # Informational while Windows is experimental: a failure here is worth reading but does not block.
       - name: Tests
-        continue-on-error: true
         run: cargo test --locked --manifest-path app/Cargo.toml
       - uses: actions/upload-artifact@v4
         with:
